@@ -90,6 +90,12 @@ pub fn decide(e: &Event) -> Action {
     }
 }
 
+/// Whether to end a stopped join at once. Only with one of the fixes on: the game's own way is to
+/// wait until one of its sockets fails, and without the fixes nothing would close the sockets.
+pub fn end_stopped_join(fix: bool, net_state: u32, stopped: bool, already: bool) -> bool {
+    fix && net_state == NS_JOINING && stopped && !already
+}
+
 /// What the Steam route does about a join, looked at many times a second.
 #[derive(Clone, Copy, Debug)]
 pub struct JoinView {
@@ -184,6 +190,15 @@ mod tests {
         }
         assert_eq!(decide(&Event { status: 11, ..E }), Action::Pass);
         assert_eq!(decide(&Event { net_state: NS_ACTIVE, status: 24, ..E }), Action::Pass);
+    }
+
+    #[test]
+    fn stopped_join_is_left_to_the_game_without_the_fixes() {
+        assert!(!end_stopped_join(false, NS_JOINING, true, false));
+        assert!(end_stopped_join(true, NS_JOINING, true, false));
+        assert!(!end_stopped_join(true, NS_JOINING, true, true));
+        assert!(!end_stopped_join(true, NS_JOINING, false, false));
+        assert!(!end_stopped_join(true, NS_ACTIVE, true, false));
     }
 
     const V: JoinView = JoinView { net_state: NS_JOINING, cancelled: false, join_ms: 0, state_ms: 0, since_attempt_ms: None, attempt_running: false, delay_ms: 5000 };

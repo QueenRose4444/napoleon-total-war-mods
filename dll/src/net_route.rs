@@ -104,6 +104,18 @@ struct Conn {
     ping_logged: bool,
     /// The message the game has been told the size of but has not fetched yet.
     next: Option<Vec<u8>>,
+    /// Messages logged so far (route test only).
+    traced: u32,
+}
+
+impl Conn {
+    /// Route test: logs the first messages of a connection (kind, size and the game's 9-byte header).
+    fn trace(&mut self, what: &str, m: &[u8]) {
+        if self.traced < 60 && cfg().steam_route_test {
+            self.traced += 1;
+            crate::log!("net: Steam route {:#x}: {what} {} bytes {:02x?}", self.handle, m.len(), &m[..m.len().min(9)]);
+        }
+    }
 }
 
 struct Join {
@@ -130,7 +142,7 @@ struct Route {
     counter: u32,
 }
 
-static ROUTE: Mutex<Route> = Mutex::new(Route {
+const EMPTY: Route = Route {
     sockets: None,
     last_open_try: None,
     open_error: String::new(),
@@ -145,10 +157,30 @@ static ROUTE: Mutex<Route> = Mutex::new(Route {
     join: None,
     cancel_sent: false,
     counter: 0,
-});
+};
+static ROUTE: Mutex<Route> = Mutex::new(EMPTY);
 
 fn route() -> MutexGuard<'static, Route> {
     ROUTE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Steam's own explanation of a closed connection, safe for a log that gets posted: no control
+/// characters, and long numbers (SteamIDs) and IP addresses blanked.
+fn scrub(s: &str) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    for ch in s.chars().chain(Some(' ')) {
+        if ch.is_ascii_digit() || ch == '.' {
+            word.push(ch);
+            continue;
+        }
+        let digits = word.bytes().filter(u8::is_ascii_digit).count();
+        let dots = word.trim_end_matches('.').matches('.').count();
+        out.push_str(if digits >= 6 || dots >= 3 { "#" } else { &word });
+        word.clear();
+        out.push(if ch.is_control() { ' ' } else { ch });
+    }
+    out.trim_end().to_string()
 }
 
 fn cfg() -> &'static NetConfig {
@@ -180,8 +212,29 @@ impl Route {
             connected_at: None,
             ping_logged: false,
             next: None,
+            traced: 0,
         });
         handle
+    }
+    /// The route attempt of the current join is over: it may be tried again after a moment.
+    fn attempt_over(&mut self, now: u32) {
+        if let Some(j) = &mut self.join {
+            j.attempt_ended = Some(now);
+        }
+    }
+    /// The join has a route attempt that can still get somewhere.
+    fn attempt_running(&self) -> bool {
+        self.conns.iter().any(|c| !c.incoming && !c.over)
+    }
+    /// Steam says this connection is over and the game knows (or need not know): tick() removes it.
+    fn mark_done(&mut self, handle: u32, now: u32) {
+        let Some(c) = self.conn(handle) else { return };
+        c.over = true;
+        c.done = true;
+        c.in_use = false;
+        if !c.incoming {
+            self.attempt_over(now);
+        }
     }
     /// Closes and forgets the connections `which` picks.
     unsafe fn drop_conns(&mut self, linger: bool, which: impl Fn(&Conn) -> bool) {
@@ -222,6 +275,9 @@ unsafe extern "C" fn w_available(sock: u32, size: *mut u32) -> u32 {
     let n = r.conn(sock).zip(s).and_then(|(c, s)| {
         if c.next.is_none() {
             c.next = s.receive(c.conn);
+            if let Some(m) = c.next.clone() {
+                c.trace("got", &m);
+            }
         }
         c.next.as_ref().map(|m| m.len() as u32)
     });
@@ -252,7 +308,11 @@ unsafe extern "C" fn w_send(sock: u32, data: *const u8, len: u32, reliable: u32)
     }
     let mut r = route();
     let s = r.sockets;
-    r.conn(sock).zip(s).is_some_and(|(c, s)| s.send(c.conn, data, len, reliable & 0xFF != 0)) as u32
+    r.conn(sock).zip(s).is_some_and(|(c, s)| {
+        let ok = s.send(c.conn, data, len, reliable & 0xFF != 0);
+        c.trace(if ok { "sent" } else { "NOT sent" }, core::slice::from_raw_parts(data, len as usize));
+        ok
+    }) as u32
 }
 
 unsafe extern "C" fn w_info(sock: u32, id: *mut u64, status: *mut i32, ip: *mut u32, port: *mut u16) -> u32 {
@@ -336,7 +396,8 @@ pub fn lobby_opened(listen: u32) {
 // ---- events (main thread) ------------------------------------------------------------------------
 
 unsafe extern "C" fn on_event(p: *const SocketEvent) {
-    let ev = *p;
+    // The game's record is not aligned (3 bytes into its queue entry).
+    let ev = core::ptr::read_unaligned(p);
     let id = (ev.remote[1] as u64) << 32 | ev.remote[0] as u64;
     let (slot_p2p, slot_ip) = (game32(SLOTS), game32(SLOTS + 4));
     let ours = is_route_handle(ev.sock);
@@ -377,6 +438,9 @@ unsafe extern "C" fn on_event(p: *const SocketEvent) {
         mask_steamid(id),
         net_state_label(e.net_state)
     );
+    if ours && is_over(ev.status) && action != Action::Pass {
+        route().mark_done(ev.sock, tick_count());
+    }
     match action {
         Action::Pass => {}
         Action::Ignore => return,
@@ -404,6 +468,9 @@ unsafe extern "C" fn on_event(p: *const SocketEvent) {
                 slot_p2p.write_volatile(0);
                 destroy(e.p2p);
             }
+            // Now, not in tick(): that cannot run during the handshake, and a host that took the
+            // route's connection first would wait on it for 10 s.
+            route().drop_conns(false, |c| !c.incoming);
         }
         Action::RouteWon | Action::Cancel => {
             let win = action == Action::RouteWon;
@@ -426,6 +493,12 @@ unsafe extern "C" fn on_event(p: *const SocketEvent) {
             crate::log!("net: join: IN, over the {name} socket (the host answered in {took})");
         } else {
             crate::log!("net: join: connected, but the host did not finish the game's handshake ({took})");
+            if ours {
+                // The game closes only sockets that still answer, so a dropped one is ours to close.
+                let mut r = route();
+                r.drop_conns(false, |c| c.handle == ev.sock);
+                r.attempt_over(tick_count());
+            }
         }
     } else if ev.status == SOCK_CONNECTED && e.net_state == NS_ACTIVE && e.host {
         let slot = (0..16).find(|i| game_flag(SLOT_USED + i) && (*game32(SLOTS + i * 12) == ev.sock || *game32(SLOTS + i * 12 + 4) == ev.sock));
@@ -435,9 +508,7 @@ unsafe extern "C" fn on_event(p: *const SocketEvent) {
         }
     }
     if ours && is_over(ev.status) {
-        if let Some(c) = route().conn(ev.sock) {
-            c.done = true;
-        }
+        route().mark_done(ev.sock, tick_count());
     }
 }
 
@@ -500,6 +571,7 @@ unsafe fn open_sockets(r: &mut Route, now: u32) {
         Ok(s) => {
             ss::on_status_changed(GetProcAddress(h, b"SteamAPI_RegisterCallback\0".as_ptr()), on_change);
             s.init_relay();
+            s.init_auth();
             r.sockets = Some(s);
             crate::log!("net: Steam route: ready to use, measuring Steam's relays");
         }
@@ -530,7 +602,7 @@ unsafe fn look_at_conns(r: &mut Route, s: Sockets, now: u32, ns: u32, stopped: b
             let how = match &info {
                 Some(i) if state == ss::ST_CONNECTED && i.relayed() => format!(", relayed by Steam (relay {})", i.relay_code()),
                 Some(_) if state == ss::ST_CONNECTED => ", direct".into(),
-                Some(i) if state == ss::ST_CLOSED_BY_PEER || state == ss::ST_PROBLEM => format!(": reason {} {}", i.end_reason, i.end_debug()),
+                Some(i) if state == ss::ST_CLOSED_BY_PEER || state == ss::ST_PROBLEM => format!(": reason {} {}", i.end_reason, scrub(&i.end_debug())),
                 _ => String::new(),
             };
             crate::log!("net: Steam route {:#x} {} {} at {age}: {}{how}", c.handle, if c.incoming { "from" } else { "to" }, mask_steamid(c.remote), conn_state_label(state));
@@ -564,9 +636,7 @@ unsafe fn look_at_conns(r: &mut Route, s: Sockets, now: u32, ns: u32, stopped: b
     }
     r.drop_conns(false, |c| c.done);
     if attempt_ended {
-        if let Some(j) = &mut r.join {
-            j.attempt_ended = Some(now);
-        }
+        r.attempt_over(now);
     }
 }
 
@@ -629,7 +699,7 @@ pub unsafe fn tick() {
                 join_ms: now.wrapping_sub(began),
                 state_ms: now.wrapping_sub(r.state_since),
                 since_attempt_ms: j.attempt_ended.map(|t| now.wrapping_sub(t)),
-                attempt_running: r.conns.iter().any(|c| !c.incoming),
+                attempt_running: r.attempt_running(),
                 delay_ms: if c.steam_route_test { 0 } else { c.steam_route_delay_seconds * 1000 },
             };
             match (join_step(&view), r.sockets) {
@@ -651,7 +721,7 @@ pub unsafe fn tick() {
                 _ => {}
             }
         }
-        if ns == NS_JOINING && stopped && !r.cancel_sent {
+        if end_stopped_join(c.join_fix || c.steam_route, ns, stopped, r.cancel_sent) {
             r.cancel_sent = true;
             events.push((0, 0, SOCK_LOCAL_DISCONNECT));
         }
@@ -722,6 +792,30 @@ mod tests {
         let mut r = route();
         let (a, b) = (r.new_handle(), r.new_handle());
         assert!(a != b && is_route_handle(a) && is_route_handle(b));
+    }
+
+    #[test]
+    fn scrubbed_reasons() {
+        assert_eq!(scrub("Application closed connection"), "Application closed connection");
+        assert_eq!(scrub("peer 76561198000001234 at 10.0.0.12:27015\ngone, code 5003."), "peer # at #:27015 gone, code 5003.");
+    }
+
+    /// The host drops the route during the handshake: the next try must be possible.
+    #[test]
+    fn dropped_route_is_tried_again() {
+        let mut r = Route { join: Some(Join { host: 7, began: 0, attempt_ended: None }), ..EMPTY };
+        let h = r.add(1, 7, false, 0);
+        r.conn(h).unwrap().in_use = true;
+        assert!(r.attempt_running());
+        r.mark_done(h, 9000);
+        assert!(!r.attempt_running());
+        assert!(r.conn(h).is_some_and(|c| c.done && !c.in_use));
+        assert_eq!(r.join.as_ref().unwrap().attempt_ended, Some(9000));
+        // A player leaving a hosted lobby is not a join attempt.
+        r.join.as_mut().unwrap().attempt_ended = None;
+        let h = r.add(2, 8, true, 0);
+        r.mark_done(h, 9500);
+        assert_eq!(r.join.as_ref().unwrap().attempt_ended, None);
     }
 
     #[test]

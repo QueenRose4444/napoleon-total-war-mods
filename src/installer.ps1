@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 if ($null -eq $script:NapTest) { $script:NapTest = $false }
 if ($null -eq $script:NapNoWindow) { $script:NapNoWindow = $false }
 if ($script:NapNoWindow) { $script:NapTest = $true }
-$script:NapRepo = 'QueenRose4444/napoleon-borderless'
+$script:NapRepo = 'QueenRose4444/napoleon-total-war-mods'
 $script:NapDll = 'dinput8.dll'
 $script:NapIni = 'napoleon-fixes.ini'
 $script:NapLog = 'napoleon-fixes.log'
@@ -21,6 +21,8 @@ $script:NapVersionFile = 'napoleon-fixes.version'
 $script:NapOtherDllBackup = 'dinput8.dll.other-mod-backup'
 $script:NapBeforeTestDir = 'napoleon-fixes-before-test'
 $script:NapTestLog = 'napoleon-fixes-test.log'
+# Logs of the last game starts (0.4.0 and newer).
+$script:NapOldLogs = 'napoleon-fixes-logs'
 
 function Write-Step([string]$Text) { Write-Host "  $Text" }
 function Write-Good([string]$Text) { Write-Host "  $Text" -ForegroundColor Green }
@@ -124,7 +126,7 @@ function Remove-OldMethod([string]$SteamPath, [string]$GameDir) {
 function Invoke-GitHubApi([string]$Path, [string]$What) {
     # Windows PowerShell 5.1 may default to TLS 1.0, which GitHub refuses.
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $headers = @{ 'User-Agent' = 'napoleon-borderless-installer'; 'Accept' = 'application/vnd.github+json' }
+    $headers = @{ 'User-Agent' = 'napoleon-total-war-mods-installer'; 'Accept' = 'application/vnd.github+json' }
     try {
         Invoke-RestMethod -Uri "https://api.github.com/repos/$($script:NapRepo)/$Path" -Headers $headers
     } catch {
@@ -169,7 +171,7 @@ function Get-ReleaseFiles($Release) {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('napoleon-borderless-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
     $zipPath = Join-Path $tmp $Release.Zip.name
-    $headers = @{ 'User-Agent' = 'napoleon-borderless-installer' }
+    $headers = @{ 'User-Agent' = 'napoleon-total-war-mods-installer' }
     Write-Step "Downloading $($Release.Zip.name)..."
     $ProgressPreference = 'SilentlyContinue'
     Invoke-WebRequest -Uri $Release.Zip.browser_download_url -OutFile $zipPath -Headers $headers -UseBasicParsing
@@ -258,6 +260,14 @@ function Save-NapTestLog([string]$GameDir) {
     }
     Move-Item -LiteralPath $log -Destination (Join-Path $GameDir $name)
     Write-Good "Kept the log as $name (send it if asked)."
+}
+
+# Removes the logs of earlier game starts: only our .log files, and the folder when nothing is left in it.
+function Remove-NapOldLogs([string]$GameDir) {
+    $d = Join-Path $GameDir $script:NapOldLogs
+    if (-not (Test-Path -LiteralPath $d)) { return }
+    Get-ChildItem -LiteralPath $d -Filter '*.log' -File | Remove-Item
+    if (-not (Get-ChildItem -LiteralPath $d -Force)) { Remove-Item -LiteralPath $d }
 }
 
 # The [fixes] settings that change the game's window. Napoleon-Network-TEST.bat switches them off.
@@ -386,6 +396,7 @@ function Uninstall-Nap([string]$SteamPath, [string]$GameDir) {
         if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p }
     }
     if ($script:NapTest) { Save-NapTestLog $GameDir }
+    else { Remove-NapOldLogs $GameDir }
     Remove-OldMethod $SteamPath $GameDir
     Write-Host ''
     Write-Good $(if ($script:NapTest) { 'Test build removed. (There was no backup, so this is a normal uninstall.)' } else { 'Uninstalled.' })
@@ -395,6 +406,12 @@ function Open-NapLog([string]$GameDir) {
     $log = @($script:NapLog, $script:NapTestLog) | ForEach-Object { Join-Path $GameDir $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if (-not $log) { Write-Step 'There is no log yet. It is written when the game starts.'; return }
     Start-Process notepad.exe -ArgumentList "`"$log`""
+    # The game was often started again since the join that failed: show the earlier logs too.
+    $old = Join-Path $GameDir $script:NapOldLogs
+    if (Test-Path -LiteralPath $old) {
+        Write-Step "Logs of earlier game starts are in $($script:NapOldLogs)\ (opened too)."
+        Start-Process explorer.exe -ArgumentList "`"$old`""
+    }
 }
 
 function Invoke-NapMenu {

@@ -1,7 +1,9 @@
 # Builds napoleon-fixes and makes the release folder + zip:
 #   dist/napoleon-fixes-<version>/{dinput8.dll, napoleon-fixes.ini, README.txt}
 #   dist/napoleon-fixes-<version>.zip
-# Usage: powershell -ExecutionPolicy Bypass -File build.ps1
+# Usage: powershell -ExecutionPolicy Bypass -File build.ps1 [-Test]
+#   -Test: for a pre-release: the ini in the zip has the network test settings switched on.
+param([switch]$Test)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 
@@ -20,6 +22,16 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 Copy-Item -LiteralPath 'target\i686-pc-windows-msvc\release\napoleon_fixes.dll' -Destination (Join-Path $out 'dinput8.dll')
 Copy-Item -LiteralPath 'napoleon-fixes.ini' -Destination $out
+if ($Test) {
+    $ini = Join-Path $out 'napoleon-fixes.ini'
+    $text = [IO.File]::ReadAllText($ini)
+    $on = [ordered]@{ relay_join = 'true'; relay_host = 'true'; join_window_seconds = '40'; socket_timeout_seconds = '25'; join_fix = 'true'; steam_route = 'true' }
+    foreach ($k in $on.Keys) {
+        if ($text -notmatch "(?m)^$k = ") { throw "no $k in the ini" }
+        $text = $text -replace "(?m)^$k = [^\r\n]*", "$k = $($on[$k])"
+    }
+    [IO.File]::WriteAllText($ini, $text)
+}
 Copy-Item -LiteralPath 'README.txt' -Destination $out
 
 $zip = Join-Path 'dist' "$name.zip"

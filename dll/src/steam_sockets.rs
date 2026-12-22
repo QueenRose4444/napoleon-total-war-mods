@@ -184,6 +184,8 @@ const S_SEND: usize = 11;
 const S_RECEIVE: usize = 14;
 const S_INFO: usize = 15;
 const S_REAL_TIME: usize = 16;
+const S_INIT_AUTH: usize = 22;
+const S_AUTH_STATUS: usize = 23;
 const U_RELAY_STATUS: usize = 1;
 const U_CHECK_PING_DATA: usize = 7;
 
@@ -226,6 +228,16 @@ impl Sockets {
 
     pub unsafe fn relay_status(&self) -> i32 {
         call!(self.utils, U_RELAY_STATUS, (*mut c_void) -> i32, core::ptr::null_mut())
+    }
+
+    /// Fetches this account's network certificate for the game early (joins need one); returns the
+    /// same availability numbers as relay_status.
+    pub unsafe fn init_auth(&self) -> i32 {
+        call!(self.sockets, S_INIT_AUTH, () -> i32,)
+    }
+
+    pub unsafe fn auth_status(&self) -> i32 {
+        call!(self.sockets, S_AUTH_STATUS, (*mut c_void) -> i32, core::ptr::null_mut())
     }
 
     unsafe fn options(timeout_s: u32, relay_only: bool) -> ([ConfigValue; 2], i32) {

@@ -639,6 +639,8 @@ unsafe fn poll() {
     let mut any = false;
     for (i, s) in p.socks.iter_mut().enumerate() {
         let h = core::ptr::read_volatile(SOCK_ADDR[i].load(Ordering::Relaxed) as *const u32);
+        // The Steam route logs its own; Steam's old API does not know that handle.
+        let h = if crate::net_route::is_route_handle(h) { 0 } else { h };
         if h != s.handle {
             if s.handle != 0 {
                 summarise(SOCK_NAMES[i], s, now, if h == 0 { "the game dropped it" } else { "the game replaced it" });

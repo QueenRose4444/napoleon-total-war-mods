@@ -219,7 +219,14 @@ Check 'normal: warns once about the test backup and names the TEST .bat option 2
 Check 'normal: leaves the backup folder alone' ((Get-Text (Join-Path $g $bk) 'napoleon-fixes.version') -eq 'v0.2.0')
 Check 'normal: still installs' ((Get-Text $g 'napoleon-fixes.version') -eq 'v0.2.1')
 # the normal uninstall still deletes the log and ignores any backup folder
+New-Item -ItemType Directory -Path (Join-Path $g 'napoleon-fixes-logs') | Out-Null
+Put $g 'napoleon-fixes-logs\2026-12-22_16-30-00.log' 'OLD'
 Run { Uninstall-Nap $null $g } | Out-Null
+Check 'normal uninstall: earlier logs and their folder are gone' (-not (Has $g 'napoleon-fixes-logs'))
+$g2 = New-Game; New-Item -ItemType Directory -Path (Join-Path $g2 'napoleon-fixes-logs') | Out-Null
+Put $g2 'napoleon-fixes-logs\a.log' 'OLD'; Put $g2 'napoleon-fixes-logs\mine.txt' 'MINE'
+Remove-NapOldLogs $g2
+Check 'earlier logs: a file of yours in there stays' ((Has $g2 'napoleon-fixes-logs\mine.txt') -and -not (Has $g2 'napoleon-fixes-logs\a.log'))
 Check 'normal uninstall: removes dll, ini, version and log; no -test log; leaves the backup folder' (-not (Has $g 'dinput8.dll') -and -not (Has $g 'napoleon-fixes.log') -and -not (Has $g 'napoleon-fixes-test.log') -and (Has $g $bk))
 
 # ---- 9. Napoleon-Network-TEST.bat: the test install with the window fixes off ----
