@@ -324,6 +324,9 @@ unsafe extern "C" fn w_retrieve(sock: u32, dest: *mut u8, room: u32, size: *mut 
         *size = m.as_ref().map_or(0, |m| m.len().min(room as usize) as u32);
     }
     let Some(m) = m else { return 0 };
+    if dest.is_null() {
+        return 0;
+    }
     core::ptr::copy_nonoverlapping(m.as_ptr(), dest, m.len().min(room as usize));
     1
 }
@@ -389,7 +392,11 @@ unsafe extern "C" fn w_destroy_listen(sock: u32, notify: u32) -> u32 {
         if sock != 0 && r.lobby == sock {
             r.lobby = 0;
             // Players still connecting to this lobby must not turn up in the next one.
-            r.drop_conns(false, |c| c.incoming && !c.announced);
+            // (The game has closed the ones it let in before it closes the lobby.)
+            r.drop_conns(false, |c| c.incoming);
+            if r.listen == u32::MAX {
+                r.listen = 0;
+            }
         }
     }
     original!(O_DESTROY_LISTEN, (u32, u32) -> u32, sock, notify)
@@ -524,8 +531,15 @@ unsafe extern "C" fn on_event(p: *const SocketEvent) {
             slot_ip.write_volatile(0);
             destroy(e.p2p, true);
             destroy(e.ip, true);
-            if let Some(c) = route().conn(ev.sock) {
-                c.in_use = win;
+            let mut r = route();
+            if win {
+                if let Some(c) = r.conn(ev.sock) {
+                    c.in_use = true;
+                }
+            } else {
+                // tick() may not have seen the stop yet: a new join of this host starts from zero.
+                r.drop_conns(false, |c| !c.incoming);
+                r.join = None;
             }
         }
     }

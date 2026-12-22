@@ -113,7 +113,7 @@ unsafe fn watch(thread: isize, exe: usize) {
 pub unsafe fn start(exe: usize) {
     let h = OpenThread(THREAD_ACCESS, 0, GetCurrentThreadId());
     if h != 0 {
-        std::thread::spawn(move || watch(h, exe));
-        crate::log!("stall watch: on (debug_stats)");
+        let on = std::thread::Builder::new().spawn(move || watch(h, exe)).is_ok();
+        crate::log!("stall watch: {} (debug_stats)", if on { "on" } else { "could not start" });
     }
 }
