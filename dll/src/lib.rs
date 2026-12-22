@@ -26,6 +26,7 @@ mod net_route;
 mod net_rules;
 mod sites;
 mod state;
+mod stall_watch;
 mod stats;
 mod steam_sockets;
 mod window;
@@ -73,6 +74,9 @@ unsafe fn start() {
     hooks::install(base);
     d3d::install(base);
     net::install(base, &cfg.net, cfg.log);
+    if cfg.debug_stats {
+        stall_watch::start(base as usize);
+    }
 }
 
 #[no_mangle]

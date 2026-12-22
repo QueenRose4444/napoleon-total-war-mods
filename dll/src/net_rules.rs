@@ -67,7 +67,8 @@ pub fn decide(e: &Event) -> Action {
     let ours = e.sock != 0 && (e.sock == e.p2p || e.sock == e.ip);
     match e.net_state {
         NS_JOINING if e.status == SOCK_CONNECTED => match (e.route, ours) {
-            (true, _) if e.cancelled => Action::Close,
+            // Stopped in the same moment: no 10 s handshake for a join nobody wants any more.
+            _ if e.cancelled => Action::Close,
             (true, _) => Action::RouteWon,
             (_, true) => Action::Won,
             _ => Action::Close,
@@ -155,6 +156,14 @@ mod tests {
         // The last one failing is the game's own case: it opens a new pair.
         assert_eq!(decide(&Event { ip: 0, ..E }), Action::Pass);
         assert_eq!(decide(&Event { sock: 0xA3, p2p: 0, ..E }), Action::Pass);
+    }
+
+    #[test]
+    fn connecting_after_the_stop_is_closed() {
+        for sock in [0xA2, 0xA3, 0x9E] {
+            assert_eq!(decide(&Event { sock, status: 1, cancelled: true, ..E }), Action::Close);
+        }
+        assert_eq!(decide(&Event { sock: 0xF1, status: 1, route: true, cancelled: true, ..E }), Action::Close);
     }
 
     #[test]

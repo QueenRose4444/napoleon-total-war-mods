@@ -167,10 +167,52 @@ unsafe fn method(obj: *mut c_void, slot: usize) -> usize {
     *(*(obj as *const *const usize)).add(slot)
 }
 
+/// Full x87 precision while Steam's code runs, the caller's setting back afterwards.
+///
+/// Direct3D 9 puts the thread that creates its device (the game's main thread) in single precision.
+/// Steam's networking library computes its clock on the x87: rounded to 24 bits it runs backwards,
+/// the library's `Assert( usecElapsed >= 0 )` fails, and Steam writes a crash dump holding the
+/// network lock: the game stood still for 4 to 7 s in every join (measured, 22 Dec 2026).
+pub struct FullPrecision(u16);
+
+pub fn x87_control() -> u16 {
+    let mut cw = 0u16;
+    unsafe { core::arch::asm!("fnstcw word ptr [{}]", in(reg) &mut cw, options(nostack)) };
+    cw
+}
+fn set_x87_control(cw: u16) {
+    unsafe { core::arch::asm!("fldcw word ptr [{}]", in(reg) &cw, options(nostack, readonly)) };
+}
+impl FullPrecision {
+    pub fn new() -> FullPrecision {
+        let cw = x87_control();
+        // Bits 8-9: 0 single, 2 double (what a Windows thread starts with), 3 extended.
+        set_x87_control(cw & !0x300 | 0x200);
+        FullPrecision(cw)
+    }
+}
+impl Drop for FullPrecision {
+    fn drop(&mut self) {
+        set_x87_control(self.0);
+    }
+}
+
+/// Told about every Steam call that took 100 ms or more.
+pub static SLOW_CALL: std::sync::OnceLock<fn(&str, u128)> = std::sync::OnceLock::new();
+
 macro_rules! call {
     ($obj:expr, $slot:expr, ($($t:ty),*) -> $r:ty, $($a:expr),*) => {{
         let f: unsafe extern "thiscall" fn(*mut c_void, $($t),*) -> $r = core::mem::transmute(method($obj, $slot));
-        f($obj, $($a),*)
+        let _precision = FullPrecision::new();
+        let t = std::time::Instant::now();
+        let r = f($obj, $($a),*);
+        let ms = t.elapsed().as_millis();
+        if ms >= 100 {
+            if let Some(tell) = SLOW_CALL.get() {
+                tell(stringify!($slot), ms);
+            }
+        }
+        r
     }};
 }
 
@@ -206,6 +248,7 @@ impl Sockets {
         let user: unsafe extern "C" fn() -> i32 = core::mem::transmute(get(b"SteamAPI_GetHSteamUser\0")?);
         let generic: unsafe extern "C" fn(*mut c_void, i32, i32, *const u8) -> *mut c_void =
             core::mem::transmute(get(b"SteamAPI_ISteamClient_GetISteamGenericInterface\0")?);
+        get(b"SteamAPI_RegisterCallback\0")?; // used by on_status_changed
         let client = create(CLIENT_VERSION.as_ptr());
         let (u, p) = (user(), pipe());
         if client.is_null() || p == 0 {
@@ -236,6 +279,7 @@ impl Sockets {
         call!(self.sockets, S_INIT_AUTH, () -> i32,)
     }
 
+    #[allow(dead_code)] // examples/relay_check.rs
     pub unsafe fn auth_status(&self) -> i32 {
         call!(self.sockets, S_AUTH_STATUS, (*mut c_void) -> i32, core::ptr::null_mut())
     }
@@ -289,6 +333,7 @@ impl Sockets {
         let len = (*m).size.max(0) as usize;
         let v = if len == 0 || (*m).data.is_null() { Vec::new() } else { core::slice::from_raw_parts((*m).data, len).to_vec() };
         if let Some(release) = (*m).release {
+            let _precision = FullPrecision::new();
             release(m);
         }
         Some(v)
@@ -359,6 +404,18 @@ mod tests {
         assert_eq!(offset_of!(Message, conn_user_data), 152);
         assert_eq!(offset_of!(Message, release), 180);
         assert_eq!(size_of::<ConfigValue>(), 16);
+    }
+
+    #[test]
+    fn full_precision_and_back() {
+        let was = x87_control();
+        set_x87_control(was & !0x300); // as Direct3D 9 leaves the main thread
+        {
+            let _p = FullPrecision::new();
+            assert_eq!(x87_control() & 0x300, 0x200);
+        }
+        assert_eq!(x87_control() & 0x300, 0);
+        set_x87_control(was);
     }
 
     #[test]

@@ -22,6 +22,11 @@ use crate::steam_sockets::{self as ss, conn_state_label, Sockets};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentThreadId() -> u32;
+}
+
 /// The virtual port both sides use: any small number, the same in every version of this DLL.
 const VPORT: i32 = 180;
 /// Our handles: 0x5E57nnnn. Steam's own handles are far smaller.
@@ -160,7 +165,25 @@ const EMPTY: Route = Route {
 };
 static ROUTE: Mutex<Route> = Mutex::new(EMPTY);
 
+/// Logs a step that took so long that the game may have stood still for it.
+struct Slow(&'static str, u32);
+const SLOW_MS: u32 = 100;
+impl Slow {
+    fn new(what: &'static str) -> Slow {
+        Slow(what, tick_count())
+    }
+}
+impl Drop for Slow {
+    fn drop(&mut self) {
+        let ms = tick_count().wrapping_sub(self.1);
+        if ms >= SLOW_MS && CFG.get().is_some_and(|c| c.net_log) {
+            crate::log!("net: Steam route: slow step: {} took {ms} ms (thread {})", self.0, unsafe { GetCurrentThreadId() });
+        }
+    }
+}
+
 fn route() -> MutexGuard<'static, Route> {
+    let _t = Slow::new("waiting for the other thread");
     ROUTE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -170,13 +193,14 @@ fn scrub(s: &str) -> String {
     let mut out = String::new();
     let mut word = String::new();
     for ch in s.chars().chain(Some(' ')) {
-        if ch.is_ascii_digit() || ch == '.' {
+        if ch.is_ascii_hexdigit() || ch == '.' || ch == ':' {
             word.push(ch);
             continue;
         }
         let digits = word.bytes().filter(u8::is_ascii_digit).count();
         let dots = word.trim_end_matches('.').matches('.').count();
-        out.push_str(if digits >= 6 || dots >= 3 { "#" } else { &word });
+        let colons = word.matches(':').count(); // IPv6, or [U:1:n]
+        out.push_str(if digits >= 6 || dots >= 3 || (colons >= 2 && digits > 0) { "#" } else { &word });
         word.clear();
         out.push(if ch.is_control() { ' ' } else { ch });
     }
@@ -270,6 +294,7 @@ unsafe extern "C" fn w_available(sock: u32, size: *mut u32) -> u32 {
     if !is_route_handle(sock) {
         return original!(O_AVAILABLE, (u32, *mut u32) -> u32, sock, size);
     }
+    let _t = Slow::new("the game's available call");
     let mut r = route();
     let s = r.sockets;
     let n = r.conn(sock).zip(s).and_then(|(c, s)| {
@@ -291,11 +316,12 @@ unsafe extern "C" fn w_retrieve(sock: u32, dest: *mut u8, room: u32, size: *mut 
     if !is_route_handle(sock) {
         return original!(O_RETRIEVE, (u32, *mut u8, u32, *mut u32) -> u32, sock, dest, room, size);
     }
+    let _t = Slow::new("the game's retrieve call");
     let mut r = route();
     let s = r.sockets;
     let m = r.conn(sock).zip(s).and_then(|(c, s)| c.next.take().or_else(|| s.receive(c.conn)));
     if !size.is_null() {
-        *size = m.as_ref().map_or(0, |m| m.len() as u32);
+        *size = m.as_ref().map_or(0, |m| m.len().min(room as usize) as u32);
     }
     let Some(m) = m else { return 0 };
     core::ptr::copy_nonoverlapping(m.as_ptr(), dest, m.len().min(room as usize));
@@ -306,11 +332,14 @@ unsafe extern "C" fn w_send(sock: u32, data: *const u8, len: u32, reliable: u32)
     if !is_route_handle(sock) {
         return original!(O_SEND, (u32, *const u8, u32, u32) -> u32, sock, data, len, reliable);
     }
+    let _t = Slow::new("the game's send call");
     let mut r = route();
     let s = r.sockets;
     r.conn(sock).zip(s).is_some_and(|(c, s)| {
         let ok = s.send(c.conn, data, len, reliable & 0xFF != 0);
-        c.trace(if ok { "sent" } else { "NOT sent" }, core::slice::from_raw_parts(data, len as usize));
+        if !data.is_null() {
+            c.trace(if ok { "sent" } else { "NOT sent" }, core::slice::from_raw_parts(data, len as usize));
+        }
         ok
     }) as u32
 }
@@ -319,6 +348,7 @@ unsafe extern "C" fn w_info(sock: u32, id: *mut u64, status: *mut i32, ip: *mut 
     if !is_route_handle(sock) {
         return original!(O_INFO, (u32, *mut u64, *mut i32, *mut u32, *mut u16) -> u32, sock, id, status, ip, port);
     }
+    let _t = Slow::new("the game's info call");
     let mut r = route();
     let s = r.sockets;
     // Asked live: during its handshake the game waits in a loop on "is this socket still there".
@@ -345,6 +375,7 @@ unsafe extern "C" fn w_destroy(sock: u32, notify: u32) -> u32 {
     if !is_route_handle(sock) {
         return original!(O_DESTROY, (u32, u32) -> u32, sock, notify);
     }
+    let _t = Slow::new("the game's destroy call");
     let mut r = route();
     let known = r.conn(sock).is_some();
     // Linger: what the game sent just before closing (a refusal, a goodbye) still goes out.
@@ -357,14 +388,18 @@ unsafe extern "C" fn w_destroy_listen(sock: u32, notify: u32) -> u32 {
         let mut r = route();
         if sock != 0 && r.lobby == sock {
             r.lobby = 0;
+            // Players still connecting to this lobby must not turn up in the next one.
+            r.drop_conns(false, |c| c.incoming && !c.announced);
         }
     }
     original!(O_DESTROY_LISTEN, (u32, u32) -> u32, sock, notify)
 }
 
-unsafe fn destroy(sock: u32) {
+/// `tell`: the other side learns of it at once. A host that already took this connection waits up to
+/// 10 s on it otherwise, and does not answer the one that won.
+unsafe fn destroy(sock: u32, tell: bool) {
     if sock != 0 {
-        w_destroy(sock, 0);
+        w_destroy(sock, tell as u32);
     }
 }
 
@@ -379,7 +414,7 @@ pub fn join_begins(host: u64) -> bool {
     if !same {
         unsafe { r.drop_conns(false, |c| !c.incoming && !c.in_use) };
         r.join = Some(Join { host, began: now, attempt_ended: None });
-        crate::log!("net: join: to host {}{}", mask_steamid(host), if c.steam_route_test { " (route test: the game's own two sockets are not used)" } else { "" });
+        crate::log!("net: join: to host {}{}", mask_steamid(host), if c.steam_route && c.steam_route_test { " (route test: the game's own two sockets are not used)" } else { "" });
     } else {
         crate::log!("net: join: the game tries again ({} into the join)", secs(now.wrapping_sub(r.join.as_ref().map_or(now, |j| j.began))));
     }
@@ -409,9 +444,13 @@ unsafe extern "C" fn on_event(p: *const SocketEvent) {
         status: ev.status,
         p2p: slot_p2p.read_volatile(),
         ip: slot_ip.read_volatile(),
-        route: ours && route().conn(ev.sock).is_some_and(|c| !c.incoming),
+        // One that ended before the game heard it had connected must not win.
+        route: ours && route().conn(ev.sock).is_some_and(|c| !c.incoming && !(c.over && ev.status == SOCK_CONNECTED)),
     };
     let c = cfg();
+    if ours && c.steam_route_test {
+        crate::log!("net: Steam route: main thread x87 control word {:#06x} (bits 0x300: 0 single, 0x200 double precision)", ss::x87_control());
+    }
     let action = if c.join_fix || c.steam_route { decide(&e) } else { Action::Pass };
     let name = match () {
         _ if ours => "Steam route",
@@ -444,7 +483,14 @@ unsafe extern "C" fn on_event(p: *const SocketEvent) {
     match action {
         Action::Pass => {}
         Action::Ignore => return,
-        Action::Close => return destroy(ev.sock),
+        Action::Close => {
+            let ours_out = route().conn(ev.sock).is_some_and(|c| !c.incoming);
+            destroy(ev.sock, true);
+            if ours_out {
+                route().attempt_over(tick_count());
+            }
+            return;
+        }
         Action::Later => {
             if let Some(c) = route().conn(ev.sock) {
                 c.announced = false;
@@ -452,7 +498,7 @@ unsafe extern "C" fn on_event(p: *const SocketEvent) {
             return;
         }
         Action::HalfFailed => {
-            destroy(ev.sock);
+            destroy(ev.sock, false);
             if ev.sock == e.p2p {
                 slot_p2p.write_volatile(0);
             } else {
@@ -463,10 +509,10 @@ unsafe extern "C" fn on_event(p: *const SocketEvent) {
         Action::Won => {
             if ev.sock == e.p2p {
                 slot_ip.write_volatile(0);
-                destroy(e.ip);
+                destroy(e.ip, true);
             } else {
                 slot_p2p.write_volatile(0);
-                destroy(e.p2p);
+                destroy(e.p2p, true);
             }
             // Now, not in tick(): that cannot run during the handshake, and a host that took the
             // route's connection first would wait on it for 10 s.
@@ -476,8 +522,8 @@ unsafe extern "C" fn on_event(p: *const SocketEvent) {
             let win = action == Action::RouteWon;
             slot_p2p.write_volatile(if win { ev.sock } else { 0 });
             slot_ip.write_volatile(0);
-            destroy(e.p2p);
-            destroy(e.ip);
+            destroy(e.p2p, true);
+            destroy(e.ip, true);
             if let Some(c) = route().conn(ev.sock) {
                 c.in_use = win;
             }
@@ -569,6 +615,7 @@ unsafe fn open_sockets(r: &mut Route, now: u32) {
     let Some(h) = export_module() else { return };
     match Sockets::open(|n| GetProcAddress(h, n.as_ptr())) {
         Ok(s) => {
+            ss::SLOW_CALL.set(|what, ms| crate::log!("net: Steam route: slow Steam call: {what} took {ms} ms")).ok();
             ss::on_status_changed(GetProcAddress(h, b"SteamAPI_RegisterCallback\0".as_ptr()), on_change);
             s.init_relay();
             s.init_auth();
@@ -643,6 +690,7 @@ unsafe fn look_at_conns(r: &mut Route, s: Sockets, now: u32, ns: u32, stopped: b
 /// Runs just before every SteamAPI_RunCallbacks of the game (about 1000 times a second).
 pub unsafe fn tick() {
     let Some(c) = CFG.get() else { return };
+    let _t = Slow::new("tick");
     let now = tick_count();
     let ns = net_state();
     let stopped = game_flag(STOP_ASKED);
@@ -679,10 +727,10 @@ pub unsafe fn tick() {
                         r.listen = u32::MAX; // do not try again for this lobby
                     }
                 }
+            } else if r.listen == u32::MAX {
+                r.listen = 0;
             } else if r.listen != 0 && now.wrapping_sub(*r.unwanted_since.get_or_insert(now)) >= LISTEN_LINGER_MS {
-                if r.listen != u32::MAX {
-                    s.close_listen(r.listen);
-                }
+                s.close_listen(r.listen);
                 r.listen = 0;
             }
             look_at_conns(r, s, now, ns, stopped, &mut events);
@@ -717,7 +765,11 @@ pub unsafe fn tick() {
                     r.drop_conns(false, |c| !c.incoming && !c.in_use);
                     r.join = None;
                 }
-                (JoinStep::EndCancelled, _) => r.drop_conns(false, |c| !c.incoming && !c.in_use),
+                (JoinStep::EndCancelled, _) => {
+                    r.drop_conns(false, |c| !c.incoming && !c.in_use);
+                    // A new join of the same host starts from zero.
+                    r.join = None;
+                }
                 _ => {}
             }
         }
@@ -797,7 +849,8 @@ mod tests {
     #[test]
     fn scrubbed_reasons() {
         assert_eq!(scrub("Application closed connection"), "Application closed connection");
-        assert_eq!(scrub("peer 76561198000001234 at 10.0.0.12:27015\ngone, code 5003."), "peer # at #:27015 gone, code 5003.");
+        assert_eq!(scrub("peer 76561198000001234 at 10.0.0.12:27015\ngone, code 5003."), "peer # at # gone, code 5003.");
+        assert_eq!(scrub("[2600:1700:ab12:3456::1]:27015 from [U:1:12345] failed"), "[#]:27015 from [U#] failed");
     }
 
     /// The host drops the route during the handshake: the next try must be possible.
