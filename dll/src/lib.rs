@@ -22,9 +22,12 @@ mod ffi;
 mod hooks;
 mod iat;
 mod net;
+mod net_route;
+mod net_rules;
 mod sites;
 mod state;
 mod stats;
+mod steam_sockets;
 mod window;
 
 use core::ffi::c_void;

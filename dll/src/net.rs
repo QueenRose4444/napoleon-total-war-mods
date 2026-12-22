@@ -21,13 +21,14 @@
 use crate::config::{NetConfig, JOIN_WINDOW_DEFAULT, SOCKET_TIMEOUT_DEFAULT};
 use crate::ffi::{GetModuleHandleW, GetProcAddress, VirtualProtect, BOOL, HMODULE};
 use core::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 #[link(name = "kernel32")]
 extern "system" {
     fn FlushInstructionCache(process: isize, addr: *const c_void, size: usize) -> BOOL;
     fn GetCurrentProcess() -> isize;
+    fn VirtualAlloc(addr: *const c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
     fn GetTickCount() -> u32;
     fn QueryPerformanceCounter(count: *mut i64) -> BOOL;
     fn QueryPerformanceFrequency(freq: *mut i64) -> BOOL;
@@ -36,7 +37,7 @@ extern "system" {
 const IMAGE_BASE: usize = 0x40_0000;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 
-const fn rva(va: usize) -> usize {
+pub const fn rva(va: usize) -> usize {
     va - IMAGE_BASE
 }
 
@@ -159,9 +160,9 @@ pub fn socket_state_label(s: i32) -> &'static str {
         -1 => "GetSocketInfo failed",
         0 => "invalid",
         1 => "connected",
-        2 => "initiated",
-        3 => "local candidates found",
-        4 => "received remote candidates",
+        10 => "started",
+        11 => "own addresses found",
+        12 => "got the other side's addresses",
         15 => "challenge handshake",
         21 => "disconnecting",
         22 => "local disconnect",
@@ -196,13 +197,14 @@ pub fn p2p_error_label(e: u8) -> &'static str {
 
 /// The game's net state dword. Writers: 0 in several reset paths; 2 when the join opens its
 /// sockets (0x447f83); 3 when a joining client's socket connects (0x449ae9) and when the host
-/// re-creates its listen socket (0x447d72); 4 when hosting starts (0x447860). Nothing writes 1.
+/// opens a lobby's listen socket (0x447d72); 4 during the game's self-test when multiplayer starts
+/// (0x447860: it listens and connects to its own SteamID, then closes both). Nothing writes 1.
 pub fn net_state_label(s: u32) -> &'static str {
     match s {
         0 => "idle / reset",
         2 => "connecting",
-        3 => "connected/active",
-        4 => "hosting",
+        3 => "in a game or hosting",
+        4 => "self-test",
         _ => "?",
     }
 }
@@ -235,11 +237,17 @@ const NETWORKING_FIELD: usize = 0x20;
 /// CreateConnectionSocket(ip, port, timeout) from the join (sub_447df0), wrapper 0xff8ed0.
 const CONNECT_CALL: usize = rva(0x44_7FC9);
 const CONNECT_WRAPPER: usize = rva(0xFF_8ED0);
-/// CreateListenSocket(vport, ip, port, relay) when hosting (sub_4477b0) and when the listen
-/// socket is re-created (sub_447c00), wrapper 0xff8f00.
-const LISTEN_CALLS: [usize; 2] = [rva(0x44_7825), rva(0x44_7C26)];
+/// CreateP2PConnectionSocket(steamID, vport, timeout, relay) from the join, wrapper 0xff8f30.
+const P2P_CALL: usize = rva(0x44_7FA8);
+const P2P_WRAPPER: usize = rva(0xFF_8F30);
+/// CreateListenSocket(vport, ip, port, relay) in the self-test (sub_4477b0) and when a lobby is
+/// opened (sub_447c00), wrapper 0xff8f00.
+const SELF_TEST_LISTEN_CALL: usize = rva(0x44_7825);
+const LOBBY_LISTEN_CALL: usize = rva(0x44_7C26);
 const LISTEN_WRAPPER: usize = rva(0xFF_8F00);
 
+/// The log's own sites were all found, so poll() may run.
+static LOG_READY: AtomicBool = AtomicBool::new(false);
 static NET_STATE: AtomicUsize = AtomicUsize::new(0);
 static SOCK_ADDR: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static CONTEXT_INIT_SLOT: AtomicUsize = AtomicUsize::new(0);
@@ -247,6 +255,9 @@ static STEAM_CONTEXT: AtomicUsize = AtomicUsize::new(0);
 static O_RUN_CALLBACKS: AtomicUsize = AtomicUsize::new(0);
 static O_CONNECT: AtomicUsize = AtomicUsize::new(0);
 static O_LISTEN: AtomicUsize = AtomicUsize::new(0);
+static O_P2P: AtomicUsize = AtomicUsize::new(0);
+/// The join in progress is a route test: the game's own two sockets are not opened.
+static SKIP_SOCKETS: AtomicBool = AtomicBool::new(false);
 
 type GetSocketInfoFn = unsafe extern "C" fn(*mut c_void, u32, *mut u64, *mut i32, *mut u32, *mut u16) -> u8;
 type GetSocketConnectionTypeFn = unsafe extern "C" fn(*mut c_void, u32) -> i32;
@@ -369,10 +380,28 @@ unsafe fn redirect_call(base: usize, site: usize, wrapper: usize, hook: usize, o
 type ConnectWrapper = unsafe extern "C" fn(*mut u32, u32, u32, i32) -> *mut u32;
 type ListenWrapper = unsafe extern "C" fn(*mut u32, i32, u32, u32, u32) -> *mut u32;
 
+type P2pWrapper = unsafe extern "C" fn(*mut u32, u32, u32, i32, i32, u32) -> *mut u32;
+
+/// The join's first socket. The direct IP one (connect_hook) follows straight after.
+unsafe extern "C" fn p2p_hook(out: *mut u32, id_low: u32, id_high: u32, vport: i32, timeout: i32, relay: u32) -> *mut u32 {
+    let skip = !crate::net_route::join_begins((id_high as u64) << 32 | id_low as u64);
+    SKIP_SOCKETS.store(skip, Ordering::Relaxed);
+    if skip {
+        *out = 0;
+        return out;
+    }
+    let f: P2pWrapper = core::mem::transmute(O_P2P.load(Ordering::Relaxed));
+    f(out, id_low, id_high, vport, timeout, relay)
+}
+
 /// The host IP the game passes here comes from its lobby record; where that is filled was not
 /// traced, so its byte order is unconfirmed and none of its octets are logged (only whether it
 /// is zero).
 unsafe extern "C" fn connect_hook(out: *mut u32, ip: u32, port: u32, timeout: i32) -> *mut u32 {
+    if SKIP_SOCKETS.load(Ordering::Relaxed) {
+        *out = 0;
+        return out;
+    }
     let f: ConnectWrapper = core::mem::transmute(O_CONNECT.load(Ordering::Relaxed));
     let r = f(out, ip, port, timeout);
     let h = if r.is_null() { 0 } else { *r };
@@ -381,17 +410,61 @@ unsafe extern "C" fn connect_hook(out: *mut u32, ip: u32, port: u32, timeout: i3
     r
 }
 
-unsafe extern "C" fn listen_hook(out: *mut u32, vport: i32, ip: u32, port: u32, relay: u32) -> *mut u32 {
+unsafe fn listen_logged(what: &str, out: *mut u32, vport: i32, ip: u32, port: u32, relay: u32) -> *mut u32 {
     let f: ListenWrapper = core::mem::transmute(O_LISTEN.load(Ordering::Relaxed));
     let r = f(out, vport, ip, port, relay);
     let h = if r.is_null() { 0 } else { *r };
     let bind = if ip == 0 { "all interfaces" } else { "one interface, ip hidden" };
     crate::log!(
-        "net: host: listen socket on port {} ({bind}, relay {}): handle {h:#x}",
+        "net: {what}: listen socket on port {} ({bind}, relay {}): handle {h:#x}",
         port & 0xFFFF,
         if relay & 0xFF != 0 { "on" } else { "off" }
     );
     r
+}
+
+unsafe extern "C" fn self_test_listen_hook(out: *mut u32, vport: i32, ip: u32, port: u32, relay: u32) -> *mut u32 {
+    listen_logged("self-test", out, vport, ip, port, relay)
+}
+
+unsafe extern "C" fn lobby_listen_hook(out: *mut u32, vport: i32, ip: u32, port: u32, relay: u32) -> *mut u32 {
+    let r = listen_logged("host: lobby open", out, vport, ip, port, relay);
+    if !r.is_null() {
+        crate::net_route::lobby_opened(*r);
+    }
+    r
+}
+
+/// Replaces the first 5 bytes of the function at `at` (whole instructions, checked by the caller)
+/// with a jump to `hook`. `orig` gets a copy of them that continues behind the jump.
+pub unsafe fn detour5(at: usize, hook: usize, orig: &AtomicUsize) -> Result<(), String> {
+    const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    let t = VirtualAlloc(core::ptr::null(), 16, MEM_COMMIT_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+    if t == 0 {
+        return Err("VirtualAlloc failed".into());
+    }
+    let jump = |from: usize, to: usize| {
+        let rel = (to.wrapping_sub(from + 5) as u32).to_le_bytes();
+        [0xE9, rel[0], rel[1], rel[2], rel[3]]
+    };
+    core::ptr::copy_nonoverlapping(at as *const u8, t as *mut u8, 5);
+    core::ptr::copy_nonoverlapping(jump(t + 5, at + 5).as_ptr(), (t + 5) as *mut u8, 5);
+    FlushInstructionCache(GetCurrentProcess(), t as *const c_void, 16);
+    orig.store(t, Ordering::Relaxed);
+    if !write_code(at, &jump(at, hook)) {
+        return Err("VirtualProtect failed".into());
+    }
+    Ok(())
+}
+
+pub fn tick_count() -> u32 {
+    unsafe { GetTickCount() }
+}
+
+/// steam_api.dll, once it is loaded.
+pub fn export_module() -> Option<HMODULE> {
+    let h = unsafe { GetModuleHandleW(crate::ffi::wide("steam_api.dll").as_ptr()) };
+    (h != 0).then_some(h)
 }
 
 // ---- the poll in SteamAPI_RunCallbacks -----------------------------------------------------------
@@ -455,7 +528,7 @@ struct Poll {
 
 static POLL: Mutex<Poll> = Mutex::new(Poll { net_state: 0, socks: [Sock::NONE; 2], session: None, session_remote: 0 });
 
-fn secs(ms: u32) -> String {
+pub fn secs(ms: u32) -> String {
     format!("{}.{} s", ms / 1000, (ms % 1000) / 100)
 }
 
@@ -622,7 +695,10 @@ unsafe fn poll() {
 /// SteamAPI_RunCallbacks from the game: look first (a failed socket is still there), then run
 /// the callbacks (which may destroy it).
 unsafe extern "C" fn run_callbacks() {
-    poll();
+    if LOG_READY.load(Ordering::Relaxed) {
+        poll();
+    }
+    crate::net_route::tick();
     let f: unsafe extern "C" fn() = core::mem::transmute(O_RUN_CALLBACKS.load(Ordering::Relaxed));
     f();
 }
@@ -630,51 +706,97 @@ unsafe extern "C" fn run_callbacks() {
 unsafe fn install_log(exe: HMODULE, base: usize) -> Result<(), String> {
     check_log_sites(base, exe)?;
     resolve_steam_exports()?;
-    let slot = crate::iat::find_slot(exe, "steam_api.dll", "SteamAPI_RunCallbacks").ok_or("steam_api.dll!SteamAPI_RunCallbacks not imported")?;
-    O_RUN_CALLBACKS.store(core::ptr::read_volatile(slot), Ordering::Relaxed);
-    crate::iat::hook(exe, "steam_api.dll", "SteamAPI_RunCallbacks", run_callbacks as *const () as usize)?;
-    crate::log!(
-        "network: net_log: watching joins (SteamAPI_RunCallbacks hooked, slot {:#x}; Steam asked at most every {} ms while connecting)",
-        IMAGE_BASE + (slot as usize - base),
-        POLL_MS.load(Ordering::Relaxed)
-    );
-    match redirect_call(base, CONNECT_CALL, CONNECT_WRAPPER, connect_hook as *const () as usize, &O_CONNECT) {
-        Ok(()) => crate::log!("network: net_log: logging the join's direct IP target"),
-        Err(e) => crate::log!("network: net_log: direct IP target not logged: {e}"),
+    LOG_READY.store(true, Ordering::Relaxed);
+    crate::log!("network: net_log: watching joins (Steam asked at most every {} ms while connecting)", POLL_MS.load(Ordering::Relaxed));
+    if let Err(e) = redirect_call(base, CONNECT_CALL, CONNECT_WRAPPER, connect_hook as *const () as usize, &O_CONNECT) {
+        crate::log!("network: net_log: direct IP target not logged: {e}");
     }
-    let mut listen_ok = 0;
-    for site in LISTEN_CALLS {
-        match redirect_call(base, site, LISTEN_WRAPPER, listen_hook as *const () as usize, &O_LISTEN) {
-            Ok(()) => listen_ok += 1,
-            Err(e) => crate::log!("network: net_log: host listen port not logged here: {e}"),
-        }
-    }
-    if listen_ok > 0 {
-        crate::log!("network: net_log: logging the host's listen port ({listen_ok} of {} sites)", LISTEN_CALLS.len());
+    if let Err(e) = redirect_call(base, SELF_TEST_LISTEN_CALL, LISTEN_WRAPPER, self_test_listen_hook as *const () as usize, &O_LISTEN) {
+        crate::log!("network: net_log: self-test not logged: {e}");
     }
     Ok(())
 }
 
+/// The join fix and the Steam route. The calls they need are redirected before the hooks go in, so
+/// a mismatch leaves the game's own joining in place.
+unsafe fn install_route(exe: HMODULE, base: usize, n: &NetConfig) -> Result<(), String> {
+    if O_CONNECT.load(Ordering::Relaxed) == 0 {
+        redirect_call(base, CONNECT_CALL, CONNECT_WRAPPER, connect_hook as *const () as usize, &O_CONNECT)?;
+    }
+    redirect_call(base, P2P_CALL, P2P_WRAPPER, p2p_hook as *const () as usize, &O_P2P)?;
+    redirect_call(base, LOBBY_LISTEN_CALL, LISTEN_WRAPPER, lobby_listen_hook as *const () as usize, &O_LISTEN)?;
+    crate::net_route::install(exe, n)
+}
+
+unsafe fn hook_run_callbacks(exe: HMODULE) -> Result<(), String> {
+    let slot = crate::iat::find_slot(exe, "steam_api.dll", "SteamAPI_RunCallbacks").ok_or("steam_api.dll!SteamAPI_RunCallbacks not imported")?;
+    O_RUN_CALLBACKS.store(core::ptr::read_volatile(slot), Ordering::Relaxed);
+    crate::iat::hook(exe, "steam_api.dll", "SteamAPI_RunCallbacks", run_callbacks as *const () as usize)?;
+    Ok(())
+}
+
 /// Applies the network settings to the loaded game. Call once at startup, from Napoleon.exe only.
-/// The byte patches do not depend on logging; the log hooks are installed only when there is a
-/// log to write to (`log_on`, the ini's `log`) and net_log is on.
+/// The byte patches, the join fix and the Steam route do not depend on logging; the log's own
+/// hooks are installed only when there is a log to write to (`log_on`, the ini's `log`) and
+/// net_log is on.
 pub unsafe fn install(exe: HMODULE, n: &NetConfig, log_on: bool) {
     let base = exe as usize;
     apply_patches(base, n);
-    if log_on && n.net_log {
+    let want_log = log_on && n.net_log;
+    let want_route = n.join_fix || n.steam_route || want_log;
+    if !want_route {
+        return;
+    }
+    // Everything below runs from SteamAPI_RunCallbacks: without that hook nothing is installed.
+    if let Err(e) = hook_run_callbacks(exe) {
+        crate::log!("network: join_fix, steam_route and net_log NOT available: {e}");
+        return;
+    }
+    if want_log {
         POLL_MS.store(n.net_poll_ms as usize, Ordering::Relaxed);
         let mut f = 0i64;
         QueryPerformanceFrequency(&mut f);
         QPC_FREQ.store(f.max(0) as usize, Ordering::Relaxed);
         if let Err(e) = install_log(exe, base) {
-            crate::log!("network: net_log off: {e}");
+            crate::log!("network: net_log: socket states not logged: {e}");
         }
+    }
+    match install_route(exe, base, n) {
+        Ok(()) => {
+            if n.join_fix || n.steam_route {
+                crate::log!("network: join_fix: on (one failed socket no longer ends the join)");
+            }
+            if n.steam_route {
+                crate::log!(
+                    "network: steam_route: on ({})",
+                    if n.steam_route_test { "TEST: joins use only Steam's relays".into() } else { format!("joins also try Steam's newer networking after {} s", n.steam_route_delay_seconds) }
+                );
+            }
+        }
+        Err(e) => crate::log!("network: join_fix, steam_route and the event log NOT applied: {e} (different game version?)"),
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A copy of the real Napoleon.exe (NAPOLEON_EXE), mapped but not run. None when it is not set.
+    pub fn map_game() -> Option<HMODULE> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> HMODULE;
+        }
+        const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x1;
+        let Ok(path) = std::env::var("NAPOLEON_EXE") else {
+            eprintln!("NAPOLEON_EXE not set: game exe test skipped");
+            return None;
+        };
+        let h = unsafe { LoadLibraryExW(crate::ffi::wide(&path).as_ptr(), 0, DONT_RESOLVE_DLL_REFERENCES) };
+        assert!(h != 0, "could not map {path}");
+        Some(h)
+    }
+
 
     #[test]
     fn join_window_default_matches_the_game() {
@@ -718,8 +840,9 @@ mod tests {
         assert_eq!(connection_type_label(2), "UDP relay");
         assert_eq!(p2p_error_label(4), "timeout");
         assert_eq!(net_state_label(2), "connecting");
-        assert_eq!(net_state_label(3), "connected/active");
-        assert_eq!(net_state_label(4), "hosting");
+        assert_eq!(net_state_label(3), "in a game or hosting");
+        assert_eq!(net_state_label(4), "self-test");
+        assert_eq!(socket_state_label(12), "got the other side's addresses");
         assert_eq!(net_state_label(1), "?");
         assert!(is_terminal(25) && is_terminal(0) && !is_terminal(1) && !is_terminal(2));
     }
@@ -729,19 +852,8 @@ mod tests {
     /// skipped when it is not set. The patches are written to the mapped copy only, never the file.
     #[test]
     fn sites_match_the_game_exe() {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn LoadLibraryExW(name: *const u16, file: isize, flags: u32) -> HMODULE;
-            fn FreeLibrary(m: HMODULE) -> BOOL;
-        }
-        const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x1;
-        let Ok(path) = std::env::var("NAPOLEON_EXE") else {
-            eprintln!("NAPOLEON_EXE not set: game exe site test skipped");
-            return;
-        };
+        let Some(h) = map_game() else { return };
         unsafe {
-            let h = LoadLibraryExW(crate::ffi::wide(&path).as_ptr(), 0, DONT_RESOLVE_DLL_REFERENCES);
-            assert!(h != 0, "could not map {path}");
             let base = h as usize;
             eprintln!("mapped at {base:#x}");
             check_log_sites(base, h).expect("log sites");
@@ -759,7 +871,7 @@ mod tests {
             for (r, old, _) in &sites {
                 assert_eq!(bytes_at(base + r, old.len()), &old[..], "original bytes at {:#x}", IMAGE_BASE + r);
             }
-            let n = NetConfig { net_log: true, net_poll_ms: 50, relay_join: true, relay_host: true, join_window_seconds: 40, socket_timeout_seconds: 25 };
+            let n = NetConfig { relay_join: true, relay_host: true, join_window_seconds: 40, socket_timeout_seconds: 25, ..NetConfig::default() };
             apply_patches(base, &n);
             for (r, _, new) in &sites {
                 assert_eq!(bytes_at(base + r, new.len()), &new[..], "patched bytes at {:#x}", IMAGE_BASE + r);
@@ -773,11 +885,11 @@ mod tests {
             assert_eq!(o.load(Ordering::Relaxed), base + CONNECT_WRAPPER);
             let at = base + CONNECT_CALL;
             assert_eq!((at + 5).wrapping_add(rd32(at + 1) as usize), fake);
-            for s in LISTEN_CALLS {
+            redirect_call(base, P2P_CALL, P2P_WRAPPER, fake, &o).expect("P2P call");
+            for s in [SELF_TEST_LISTEN_CALL, LOBBY_LISTEN_CALL] {
                 redirect_call(base, s, LISTEN_WRAPPER, fake, &o).expect("listen call");
             }
             assert!(redirect_call(base, CONNECT_CALL, CONNECT_WRAPPER, fake, &o).is_err(), "a redirected call must not match again");
-            FreeLibrary(h);
         }
     }
 

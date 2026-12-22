@@ -39,6 +39,15 @@ pub struct NetConfig {
     pub join_window_seconds: u32,
     /// Seconds each connection socket may take to connect (game: 10).
     pub socket_timeout_seconds: u32,
+    /// Joining: one failed socket does not end the join while the other is still trying.
+    pub join_fix: bool,
+    /// Join and host over Steam's newer networking (with Valve's relays) as well. Both players
+    /// need it. Includes join_fix.
+    pub steam_route: bool,
+    /// Joining: seconds the game's own two sockets get before the Steam route is tried too.
+    pub steam_route_delay_seconds: u32,
+    /// Testing: joins use only the Steam route, and only relayed.
+    pub steam_route_test: bool,
 }
 
 pub const NET_POLL_DEFAULT: u32 = 50;
@@ -47,6 +56,9 @@ pub const JOIN_WINDOW_DEFAULT: u32 = 15;
 pub const JOIN_WINDOW_RANGE: (u32, u32) = (5, 300);
 pub const SOCKET_TIMEOUT_DEFAULT: u32 = 10;
 pub const SOCKET_TIMEOUT_RANGE: (u32, u32) = (1, 120);
+/// A good direct join took 4.3 s (measured 2026-12-22): it should win when it works.
+pub const ROUTE_DELAY_DEFAULT: u32 = 5;
+pub const ROUTE_DELAY_RANGE: (u32, u32) = (0, 60);
 
 impl Default for NetConfig {
     fn default() -> Self {
@@ -57,6 +69,10 @@ impl Default for NetConfig {
             relay_host: false,
             join_window_seconds: JOIN_WINDOW_DEFAULT,
             socket_timeout_seconds: SOCKET_TIMEOUT_DEFAULT,
+            join_fix: false,
+            steam_route: false,
+            steam_route_delay_seconds: ROUTE_DELAY_DEFAULT,
+            steam_route_test: false,
         }
     }
 }
@@ -142,6 +158,23 @@ join_window_seconds = 15
 ; Seconds each connection attempt may take inside that time (the game tries Steam
 ; peer-to-peer and a direct IP connection side by side). The game's own value is 10. 1 to 120.
 socket_timeout_seconds = 10
+
+; The game tries two ways to connect at once and gives up on both as soon as one fails (its
+; direct connection fails after about 10 seconds). join_fix = true lets the other one go on.
+join_fix = false
+
+; steam_route = true: when you join, also connect over Steam's newer networking, which can go
+; through Steam's own servers, so neither player's router has to let the other one in. When you
+; host, players who have this too can join you that way. BOTH players need it; with anyone else
+; the game connects as it always did. Turns join_fix on as well. Set join_window_seconds to 40
+; with it, so there is time for it.
+steam_route = false
+
+; Seconds the game's own two ways get before the Steam route is tried as well. 0 to 60.
+steam_route_delay_seconds = 5
+
+; Testing only: joins use nothing but the Steam route, and only through Steam's servers.
+steam_route_test = false
 ";
 
 fn parse_bool(v: &str) -> Option<bool> {
@@ -186,6 +219,12 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
                 }
                 continue;
             }
+            "steam_route_delay_seconds" => {
+                if let Some(n) = parse_number(&k, v, ROUTE_DELAY_RANGE, &mut warnings) {
+                    c.net.steam_route_delay_seconds = n;
+                }
+                continue;
+            }
             "net_poll_ms" => {
                 if let Some(n) = parse_number(&k, v, NET_POLL_RANGE, &mut warnings) {
                     c.net.net_poll_ms = n;
@@ -215,6 +254,9 @@ pub fn parse(text: &str) -> (Config, Vec<String>) {
             "net_log" => c.net.net_log = b,
             "relay_join" => c.net.relay_join = b,
             "relay_host" => c.net.relay_host = b,
+            "join_fix" => c.net.join_fix = b,
+            "steam_route" => c.net.steam_route = b,
+            "steam_route_test" => c.net.steam_route_test = b,
             _ => warnings.push(format!("unknown setting: {k}")),
         }
     }
@@ -256,6 +298,15 @@ mod tests {
         assert!(!n.relay_host);
         assert_eq!(n.join_window_seconds, 15);
         assert_eq!(n.socket_timeout_seconds, 10);
+        assert!(!n.join_fix && !n.steam_route && !n.steam_route_test);
+    }
+
+    #[test]
+    fn steam_route_values() {
+        let (c, w) = parse("join_fix = true\nsteam_route = on\nsteam_route_delay_seconds = 90\nsteam_route_test = true\n");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(c.net.join_fix && c.net.steam_route && c.net.steam_route_test);
+        assert_eq!(c.net.steam_route_delay_seconds, 60);
     }
 
     #[test]
