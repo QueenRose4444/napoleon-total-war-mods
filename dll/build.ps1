@@ -16,7 +16,8 @@ if ($LASTEXITCODE -ne 0) { throw 'smoke test failed' }
 
 $version = (Select-String -LiteralPath Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
 $name = "napoleon-fixes-$version"
-$out = Join-Path 'dist' $name
+$dist = Join-Path $PSScriptRoot 'dist'  # whole path: .NET does not follow Set-Location
+$out = Join-Path $dist $name
 if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
@@ -34,7 +35,7 @@ if ($Test) {
 }
 Copy-Item -LiteralPath 'README.txt' -Destination $out
 
-$zip = Join-Path 'dist' "$name.zip"
+$zip = Join-Path $dist "$name.zip"
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 Compress-Archive -Path (Join-Path $out '*') -DestinationPath $zip
 # The installer checks the download against this (format: "<hash>  <file name>").

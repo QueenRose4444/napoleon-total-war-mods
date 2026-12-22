@@ -266,7 +266,7 @@ function Save-NapTestLog([string]$GameDir) {
 function Remove-NapOldLogs([string]$GameDir) {
     $d = Join-Path $GameDir $script:NapOldLogs
     if (-not (Test-Path -LiteralPath $d)) { return }
-    Get-ChildItem -LiteralPath $d -Filter '*.log' -File | Remove-Item
+    Get-ChildItem -LiteralPath $d -File | Where-Object { $_.Extension -eq '.log' } | Remove-Item
     if (-not (Get-ChildItem -LiteralPath $d -Force)) { Remove-Item -LiteralPath $d }
 }
 

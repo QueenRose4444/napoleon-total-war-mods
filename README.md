@@ -1,6 +1,9 @@
-# Napoleon: Total War - Borderless Fullscreen
+# Napoleon: Total War mods
 
-Fixes for the Steam version of Napoleon: Total War (Definitive Edition):
+Fixes for the Steam version of Napoleon: Total War (Definitive Edition), in one small DLL: borderless
+fullscreen that does not pause the game, and (in testing) a fix for joins that end in "No response from
+host". This repository was called `napoleon-borderless` before; old links still work.
+
 
 - **Fullscreen becomes borderless fullscreen.** Alt-tab is instant, a second monitor works normally,
   and the game no longer minimises itself when you click away.
@@ -11,7 +14,10 @@ Fixes for the Steam version of Napoleon: Total War (Definitive Edition):
 - **The mouse stays inside the game** while it is in front, so edge scrolling works with two monitors.
   It is let go as soon as you alt-tab.
 
-It only changes how the game's window behaves. No game data is touched, so you can still play
+- **Joining a friend when the two routers will not connect** (in testing, off by default): a third way to
+  connect, through Steam's own servers. See [Multiplayer connection settings](#multiplayer-connection-settings).
+
+No game data is touched, so you can still play
 multiplayer with friends who do not have it.
 
 ## Install (easy way)
@@ -32,7 +38,7 @@ option for you (Steam has to restart for that, it asks first).
 
 ## Test builds
 
-A test build is a pre-release (a release marked "pre-release" on GitHub, for example `v0.3.0-test`)
+A test build is a pre-release (a release marked "pre-release" on GitHub, for example `v0.4.0-test`)
 with fixes that are still being tried, for example for joining a friend's multiplayer game. The normal
 `Napoleon-Borderless.bat` ignores pre-releases, so it never installs one by accident.
 
@@ -74,7 +80,7 @@ warns you about it once and leaves it alone.
 3. Copy `dinput8.dll` and `napoleon-fixes.ini` into that folder (next to `Napoleon.exe`).
 4. Start the game as usual.
 
-Uninstall: delete `dinput8.dll`, `napoleon-fixes.ini` and `napoleon-fixes.log` from the game folder.
+Uninstall: delete `dinput8.dll`, `napoleon-fixes.ini`, `napoleon-fixes.log` and the `napoleon-fixes-logs` folder.
 
 ## Settings
 
@@ -91,22 +97,33 @@ it updates.
 | `confine_cursor` | true | The mouse stays inside the game while it is in front |
 | `log` | true | Writes `napoleon-fixes.log` next to the game |
 
-### Multiplayer connection settings (experimental, untested)
+### Multiplayer connection settings
 
-The `[network]` section is for finding out why joining a friend's game sometimes fails with
-"No response from host". These settings are not known to fix anything yet. The defaults are the
-game's own behaviour, except that the log is on.
+The game connects two players in two ways at once: Steam peer-to-peer and a direct IP connection. With some
+routers neither gets through, and the join ends in "No response from host". On top of that, the game gives up
+on both ways as soon as one of them fails.
+
+`steam_route` adds a third way over Steam's newer networking, which goes through Steam's own servers when it
+has to, so neither router has to let the other player in. **Both players need it**: with anyone who does not
+have it, the game connects as it always did. It is off by default while it is being tested; the test builds
+switch it on. The defaults of this section are the game's own behaviour, except that the log is on.
 
 | Setting | Default | What it does |
 |---|---|---|
 | `net_log` | true | Logs what a join is doing: the game's connection state, each connection attempt and how it ended (for example "timeout during connect"), whether Steam connected directly or through its relay, and Steam's peer-to-peer error. Steam IDs show only their last 4 digits and IP addresses only `a.b.x.x`, so the log can be posted in an issue. Needs `log = true` |
 | `net_poll_ms` | 50 | How often (milliseconds) `net_log` asks Steam about a join that is still connecting (10 to 1000). Settled connections are asked at most every 250 ms |
-| `relay_join` | false | When you join: lets Steam route the connection through its own servers if the two PCs cannot connect directly (the game turns this off). Only the route changes, not the game data. A relayed game may have a little more lag. It also turns relay on for the host's own connection to itself when you host (the game uses the same code). **Untested:** whether a host without this accepts a relayed join, and whether the host also needs `relay_host` |
-| `relay_host` | false | The same for games you host (the connection other players join). Untested, like `relay_join` |
+| `relay_join` | false | When you join: lets Steam route the connection through its own servers if the two PCs cannot connect directly (the game turns this off). Only the route changes, not the game data. A relayed game may have a little more lag. It also turns relay on for the host's own connection to itself when you host (the game uses the same code). It helps when only the direct way is blocked (tested), but in a real failed join it was not enough |
+| `relay_host` | false | The same for games you host (the connection other players join) |
 | `join_window_seconds` | 15 | How long a join may take before "No response from host" (5 to 300; the game's own value is 15) |
 | `socket_timeout_seconds` | 10 | How long each connection attempt may take inside that time (1 to 120; the game's own value is 10) |
 
-If something goes wrong, `napoleon-fixes.log` says what was fixed and what failed. Attach it to an issue.
+| `join_fix` | false | When one of the game's two ways to connect fails, the other one goes on (the game drops both) |
+| `steam_route` | false | The third way described above, when you join and when you host. Turns `join_fix` on as well. Set `join_window_seconds` to 40 with it |
+| `steam_route_delay_seconds` | 5 | How long the game's own two ways get before the Steam route is tried as well (0 to 60) |
+| `steam_route_test` | false | Testing only: joins use nothing but the Steam route, and only through Steam's servers |
+
+If something goes wrong, `napoleon-fixes.log` says what was fixed and what failed. Attach it to an issue. The
+logs of the last 10 starts before that are in `napoleon-fixes-logs\`.
 
 ## Measured
 
@@ -141,7 +158,9 @@ game folder first). It forwards everything to the real `dinput8.dll` in System32
 - with `net_log` on, reads the state of the game's Steam join sockets from the game's Steam
   callback thread (asking Steam at most every `net_poll_ms` while a join is connecting) and logs
   changes (it does not change them); the other `[network]` settings change the arguments the game
-  passes when it opens those sockets.
+  passes when it opens those sockets;
+- with `steam_route` on, opens an ISteamNetworkingSockets connection next to the game's sockets and shows it to
+  the game as one of its own, by answering the game's calls for that socket.
 
 Each change hooks one call made from one known place in `Napoleon.exe`. Those places are checked
 against the exe's bytes at start, and any that do not match are left alone.
@@ -151,7 +170,8 @@ against the exe's bytes at start, and any that do not match are left alone.
 - `dll/`: the fix itself (Rust). Needs the `i686-pc-windows-msvc` target
   (`rustup target add i686-pc-windows-msvc`) and Visual Studio's C++ build tools.
   `powershell -ExecutionPolicy Bypass -File dll\build.ps1` runs the tests and makes
-  `dll/dist/napoleon-fixes-<version>.zip` and its `.sha256`.
+  `dll/dist/napoleon-fixes-<version>.zip` and its `.sha256`. With `-Test` the settings file in the zip has the
+  network fixes switched on (for a pre-release).
 - `build.ps1`: builds `dist/Napoleon-Borderless.bat` and `dist/Napoleon-Borderless-TEST.bat` from `src/`
   (the same installer; the TEST one only has a flag set).
 - Tests: `tests/test-modules.ps1` (Steam config logic, on copies), `tests/test-testbat.ps1` (the test-build

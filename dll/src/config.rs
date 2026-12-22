@@ -92,90 +92,7 @@ impl Default for Config {
     }
 }
 
-pub const DEFAULT_INI: &str = "\
-; napoleon-fixes settings. true or false, or a number where shown.
-; Changes apply the next time the game starts.
-
-[fixes]
-; The game's Fullscreen mode becomes borderless fullscreen: alt-tab no longer minimises the
-; game, so a multiplayer battle does not stop for everyone while you are tabbed out.
-; false = the game's own (exclusive) fullscreen.
-fullscreen_as_borderless = true
-
-; The game keeps running while its window is minimised.
-keep_running_minimised = true
-
-; In Windowed mode, pick your monitor's resolution and the window loses its frame
-; (borderless fullscreen without touching the Fullscreen setting). Smaller sizes stay normal windows.
-borderless_windowed = true
-
-; Borderless fullscreen at a lower resolution than the monitor is stretched to fill the monitor.
-stretch_to_monitor = true
-
-; Keep the mouse inside the game while it is the front window, so edge scrolling works with
-; more than one monitor. It is let go as soon as you alt-tab.
-confine_cursor = true
-
-; Write napoleon-fixes.log next to the game (what was fixed, and anything that failed).
-log = true
-
-; Testing only: log how many frames the game draws every 2 seconds.
-debug_stats = false
-
-[network]
-; Multiplayer connection settings. EXPERIMENTAL and untested: they are here to find out why a
-; join fails with \"No response from host\"; they are not known to fix it yet.
-; The defaults are the game's own behaviour.
-
-; Log what a multiplayer join is doing to napoleon-fixes.log: the connection state, whether
-; Steam connected directly or through its relay, and why a join failed (the game itself only
-; says \"No response from host\"). Steam IDs and IP addresses are shortened in the log, so it
-; can be posted in a bug report. Needs log = true as well.
-net_log = true
-
-; How often, in milliseconds, net_log asks Steam about a join that is still connecting.
-; A connection that has settled (connected or ended) is asked at most every 250 ms. 10 to 1000.
-net_poll_ms = 50
-
-; Relay: Steam may route the connection through its own servers when the two PCs cannot
-; connect to each other directly. Only the route changes, not the game data. A relayed game
-; may have a little more lag. The game turns relay off.
-; relay_join = true turns it on for the connection when you join someone's game. It also
-; turns it on for the host's own connection to itself when you host (the game uses the same
-; code for both).
-; UNTESTED: whether a host without this accepts a relayed join, and whether the host also
-; needs relay_host.
-relay_join = false
-
-; relay_host = true turns relay on for the games you host (the connection other players join).
-; UNTESTED, like relay_join.
-relay_host = false
-
-; Seconds a join may take to connect before the game gives up with \"No response from host\".
-; The game's own value is 15. 5 to 300.
-join_window_seconds = 15
-
-; Seconds each connection attempt may take inside that time (the game tries Steam
-; peer-to-peer and a direct IP connection side by side). The game's own value is 10. 1 to 120.
-socket_timeout_seconds = 10
-
-; The game tries two ways to connect at once and gives up on both as soon as one fails (its
-; direct connection fails after about 10 seconds). join_fix = true lets the other one go on.
-join_fix = false
-
-; steam_route = true: when you join, also connect over Steam's newer networking, which can go
-; through Steam's own servers, so neither player's router has to let the other one in. When you
-; host, players who have this too can join you that way. BOTH players need it; with anyone else
-; the game connects as it always did. Turns join_fix on as well. Set join_window_seconds to 40
-; with it, so there is time for it.
-steam_route = false
-
-; Seconds the game's own two ways get before the Steam route is tried as well. 0 to 60.
-steam_route_delay_seconds = 5
-
-; Testing only: joins use nothing but the Steam route, and only through Steam's servers.
-steam_route_test = false
-";
+pub const DEFAULT_INI: &str = include_str!("../napoleon-fixes.ini");
 
 fn parse_bool(v: &str) -> Option<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
@@ -269,7 +186,7 @@ pub fn load(dir: &Path) -> (Config, Vec<String>) {
     match std::fs::read_to_string(&path) {
         Ok(t) => parse(&t),
         Err(_) => {
-            let _ = std::fs::write(&path, DEFAULT_INI.replace('\n', "\r\n"));
+            let _ = std::fs::write(&path, DEFAULT_INI.replace("\r\n", "\n").replace('\n', "\r\n"));
             (Config::default(), vec!["napoleon-fixes.ini was missing: wrote the defaults".into()])
         }
     }
@@ -366,12 +283,6 @@ mod tests {
         let (c, w) = parse("join_window_seconds = soon\nsocket_timeout_seconds = 2.5\nrelay_join = maybe\n");
         assert_eq!(c.net, NetConfig::default());
         assert_eq!(w.len(), 3, "{w:?}");
-    }
-
-    #[test]
-    fn shipped_ini_matches_defaults() {
-        let shipped = include_str!("../napoleon-fixes.ini").replace("\r\n", "\n");
-        assert_eq!(shipped, DEFAULT_INI, "napoleon-fixes.ini differs from DEFAULT_INI");
     }
 
     #[test]

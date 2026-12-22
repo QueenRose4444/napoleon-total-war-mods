@@ -1,4 +1,4 @@
-Napoleon Fixes 0.3.0  -  for Napoleon: Total War (Steam)
+Napoleon Fixes 0.4.0  -  for Napoleon: Total War (Steam)
 =========================================================
 
 What it does
@@ -18,7 +18,7 @@ Measured on the main menu, 2026-12-13 (frames the game ran per 2 seconds):
   game's own Windowed     ~2200        0          ~2200
   with Napoleon Fixes     ~2100     ~2000         ~2000
 
-It only changes how the game's window behaves. It does not touch any game data, so you can still
+It does not touch any game data, so you can still
 play multiplayer with friends who do not have it.
 
 One thing it cannot fix: if a friend WITHOUT it alt-tabs out of the game's own Fullscreen, the
@@ -38,11 +38,15 @@ Settings
 Open napoleon-fixes.ini in Notepad. Every fix can be turned off (true / false). Changes apply the
 next time the game starts.
 
-Multiplayer connection settings ([network] in the ini) - EXPERIMENTAL, UNTESTED
--------------------------------------------------------------------------------
-These are for finding out why joining a friend's game sometimes fails with "No response from
-host". They are not known to fix anything yet. The defaults are the game's own behaviour, except
-that the log is on.
+Multiplayer connection settings ([network] in the ini)
+------------------------------------------------------
+The game connects two players in two ways at once: Steam peer-to-peer and a direct IP connection.
+With some routers neither gets through, and the join ends in "No response from host".
+
+steam_route adds a third way, through Steam's own servers, so neither router has to let the other
+player in. BOTH PLAYERS NEED IT: with anyone who does not have it, the game connects as it always
+did. It is off by default while it is being tested; the test builds switch it on. The defaults of
+this section are the game's own behaviour, except that the log is on.
 
   net_log = true          Writes what a join is doing into napoleon-fixes.log: the game's
                           connection state, each connection attempt and how it ended (for
@@ -57,21 +61,29 @@ that the log is on.
                           off). Only the route changes, not the game data. A relayed game may
                           have a little more lag. It also turns relay on for the host's own
                           connection to itself when you host (the game uses the same code).
-                          UNTESTED: whether a host without this accepts a relayed join, and
-                          whether the host also needs relay_host.
+                          It helps when only the direct way is blocked (tested), but in a
+                          real failed join it was not enough.
   relay_host = false      true: the same for games you host (the connection other players
-                          join). UNTESTED, like relay_join.
+                          join).
   join_window_seconds = 15     How long a join may take before "No response from host"
                                (5 to 300; the game's own value is 15).
   socket_timeout_seconds = 10  How long each connection attempt may take inside that time
                                (1 to 120; the game's own value is 10).
+  join_fix = false        true: when one of the game's two ways to connect fails, the other
+                          one goes on (the game drops both).
+  steam_route = false     true: the third way described above, when you join and when you host.
+                          Turns join_fix on as well. Set join_window_seconds to 40 with it.
+  steam_route_delay_seconds = 5  How long the game's own two ways get before the Steam route is
+                          tried as well (0 to 60).
+  steam_route_test = false  Testing only: joins use nothing but the Steam route.
 
 If something goes wrong, napoleon-fixes.log (next to Napoleon.exe) says what was fixed and what
-failed. Send that file along with your report.
+failed. Send that file along with your report. Earlier logs are in the napoleon-fixes-logs folder.
 
 Uninstall
 ---------
-Delete dinput8.dll (and napoleon-fixes.ini / napoleon-fixes.log) from the game folder.
+Delete dinput8.dll (and napoleon-fixes.ini, napoleon-fixes.log and the napoleon-fixes-logs folder)
+from the game folder.
 
 Notes
 -----
